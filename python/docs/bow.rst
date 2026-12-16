@@ -391,6 +391,44 @@ The index automatically detects and loads auxiliary components
     query = analyzer.analyze_query("quick fox")
     results = scored.search_maxscore(query, top_k=10)
 
+Query tokens and offsets
+------------------------
+
+:meth:`~impact_index.TextAnalyzer.analyze_query` only returns known terms.
+To know which characters of a query give which term,
+:meth:`~impact_index.TextAnalyzer.analyze_query_tokens` returns every token
+of the text as a :class:`~impact_index.QueryToken`:
+
+.. code-block:: python
+
+    text = "boil-egg.time the Eggs"
+    for t in analyzer.analyze_query_tokens(text):
+        print(text[t.start:t.end], t.term, t.term_id, t.stop_word)
+    # boil      boil     12    False
+    # egg.time  egg.tim  None  False   <- one token, not in the vocabulary
+    # the       the      None  True    <- stop word
+    # Eggs      egg      7     False
+
+``start`` and ``end`` are Python string indices in the original text. They
+cover the whole token, with what normalization and stemming remove
+(``king's`` gives the term ``king``). Counting the term ids that are not
+``None`` gives exactly ``analyze_query(text)``: both use the same code.
+Characters outside any token (spaces, punctuation) are ignored by the search.
+
+Offsets are exact for all tokenizers and pipelines, but tokens do not always
+split the text:
+
+- ``pipeline="pyserini"`` for Chinese: tokens are overlapping bigrams.
+- ``pipeline="pyserini"`` for Korean: a word can be analyzed into morphemes
+  that are not substrings of it (contractions, inflected forms). No part of
+  the word can be attributed to one of them, so they all have the offsets of
+  the word.
+
+With Lucene analyzers (``pipeline="pyserini"``, languages other than
+English), a token can also be discarded for its part of speech (Japanese,
+Korean) or its length (more than 255 UTF-16 code units): it is reported as a
+stop word, with an empty ``term``.
+
 How BM25 scores are computed
 ----------------------------
 
@@ -518,6 +556,32 @@ weight]}``), ``{"combine": [[w1, node1], ...]}``, ``{"syn": [ix, ...]}``,
 ``{"band": [node, ...]}``, ``{"phrase": [ix, ...]}``, or ``{"window":
 {"terms": [ix, ...], "width": N}}``.
 
+:meth:`TextAnalyzer.analyze_structured_query()
+<impact_index.TextAnalyzer.analyze_structured_query>` tells how a matchop
+string is read, without searching. It returns the tokens (as in `Query tokens
+and offsets`_) and the operators, with their offsets in the query string:
+
+.. code-block:: python
+
+    query = "#combine:0=2(quick #1(the zork fox))"
+    analysis = index.analyzer().analyze_structured_query(query)
+    for o in analysis.operators:
+        print(query[o.start:o.end], o.name, o.parent, o.weight, o.used)
+    # #combine:0=2(quick #1(the zork fox)) combine None 1.0 True
+    # #1(the zork fox)                     phrase  0    1.0 False
+    for t in analysis.tokens:
+        print(query[t.start:t.end], t.term_id, t.operator, t.weight, t.used)
+    # quick 3    0 2.0 True
+    # the   None 1 1.0 False
+    # zork  None 1 1.0 False
+    # fox   5    1 1.0 False
+
+``parent`` and ``operator`` are indices in ``analysis.operators``. ``used``
+tells what is searched: here ``zork`` is not in the vocabulary, so the whole
+phrase is dropped, and ``fox`` with it. A word of a matchop string gives at
+most one term: if the tokenizer splits it (``quick-fox``), only its first
+known term is used. Write ``quick fox`` or ``#1(quick fox)`` instead.
+
 To run many structured queries at once,
 :meth:`~impact_index.Index.search_wand_query_many` /
 :meth:`~impact_index.Index.search_maxscore_query_many` (also on
@@ -589,6 +653,21 @@ API reference
    :show-inheritance:
 
 .. autoapiclass:: impact_index.TextAnalyzer
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoapiclass:: impact_index.QueryToken
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoapiclass:: impact_index.QueryOperator
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoapiclass:: impact_index.StructuredQueryAnalysis
    :members:
    :undoc-members:
    :show-inheritance:

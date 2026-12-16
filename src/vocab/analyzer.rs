@@ -7,6 +7,8 @@
 #[cfg(feature = "analysis")]
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "analysis")]
+use std::ops::Range;
+#[cfg(feature = "analysis")]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -15,11 +17,82 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(feature = "analysis")]
 use crate::base::TermIndex;
+#[cfg(feature = "analysis")]
+use crate::query::{parse_matchop_sources, OperatorSource, QueryError, QueryNode, Resolved};
 
 #[cfg(feature = "analysis")]
 use super::stemmer::Stemmer;
 #[cfg(feature = "analysis")]
 use super::Vocabulary;
+
+/// A token as output by a tokenizer (lowercased/normalized, not stemmed),
+/// with the bytes of the text it comes from
+///
+/// The text is empty for a token that the analyzer discards whatever the
+/// stop word list (part-of-speech filter of the Lucene Japanese/Korean
+/// analyzers, token longer than Lucene's limit); it still has a position.
+#[cfg(feature = "analysis")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpannedToken {
+    /// Normalized text
+    pub text: String,
+    /// Bytes of the original (not normalized) text
+    pub span: Range<usize>,
+}
+
+#[cfg(feature = "analysis")]
+impl SpannedToken {
+    pub(crate) fn new(text: impl Into<String>, span: Range<usize>) -> Self {
+        Self {
+            text: text.into(),
+            span,
+        }
+    }
+}
+
+/// What query analysis makes of one token of the text (see
+/// [`TextAnalyzer::analyze_query_tokens`])
+#[cfg(feature = "analysis")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryToken {
+    /// Bytes of the query this token comes from: the whole token as split by
+    /// the tokenizer, including what normalization and stemming remove
+    pub span: Range<usize>,
+    /// The term looked up in the vocabulary; for a stop word, the form that
+    /// matched the stop word list (not stemmed if removed before stemming),
+    /// or an empty string if the token was discarded without using that list
+    /// (see [`SpannedToken`])
+    pub term: String,
+    /// Term id, stop word or unknown term
+    pub resolved: Resolved,
+}
+
+/// A token of a structured query (see [`TextAnalyzer::analyze_matchop`])
+#[cfg(feature = "analysis")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchopToken {
+    /// The token, its bytes being relative to the whole query string
+    pub token: QueryToken,
+    /// Operator it belongs to (index in [`MatchopAnalysis::operators`]),
+    /// `None` at the top level
+    pub parent: Option<usize>,
+    /// Its weight in the parent `#combine` (1 elsewhere)
+    pub weight: f32,
+    /// Whether this is a term of the query that is searched
+    pub used: bool,
+}
+
+/// A parsed structured query, with the origin of each of its parts
+#[cfg(feature = "analysis")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchopAnalysis {
+    /// The query, as searched
+    pub node: QueryNode,
+    /// The operators, in text order (parents before children)
+    pub operators: Vec<OperatorSource>,
+    /// The tokens, in text order
+    pub tokens: Vec<MatchopToken>,
+}
 
 /// Stem each stop word so it can be matched against already-stemmed tokens.
 /// See [`TextAnalyzer::stemmed_stop_words`] for why this exists.
@@ -74,8 +147,8 @@ enum PisaTokenKind {
 /// pipeline-comparison notes) since [`TextAnalyzer`] always indexes
 /// lowercased text regardless of tokenizer.
 #[cfg(feature = "analysis")]
-fn pisa_tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
+fn pisa_tokenize(text: &str) -> Vec<SpannedToken> {
+    let (starts, chars): (Vec<usize>, Vec<char>) = text.char_indices().unzip();
     let n = chars.len();
 
     let alpha_run = |from: usize| -> usize {
@@ -157,7 +230,8 @@ fn pisa_tokenize(text: &str) -> Vec<String> {
                     PisaTokenKind::Term => span,
                 };
                 if !token.is_empty() {
-                    out.push(token.to_lowercase());
+                    let end_byte = starts.get(end).copied().unwrap_or(text.len());
+                    out.push(SpannedToken::new(token.to_lowercase(), starts[i]..end_byte));
                 }
                 i = end;
             }
@@ -302,18 +376,19 @@ impl std::str::FromStr for Tokenizer {
 /// see [`super::icu`]). Segments are kept, like `unicode_words`, when they
 /// contain an alphanumeric character: ICU4X's own word type is not usable
 /// for that, as it tags some Devanagari words (e.g. "जा") as non-words.
+/// Each word comes with its byte offset.
 #[cfg(feature = "analysis")]
 fn icu_words<'t>(
     segmenter: icu_segmenter::WordSegmenterBorrowed<'_>,
     text: &'t str,
-) -> Vec<&'t str> {
+) -> Vec<(usize, &'t str)> {
     let mut words = Vec::new();
     let mut last = 0;
     for boundary in segmenter.segment_str(text) {
         if boundary > last {
             let segment = &text[last..boundary];
             if segment.chars().any(char::is_alphanumeric) {
-                words.push(segment);
+                words.push((last, segment));
             }
             last = boundary;
         }
@@ -703,25 +778,28 @@ impl TextAnalyzer {
     /// directly on the raw text (its period/apostrophe rules don't compose
     /// with UAX#29 splitting -- see that function); every other variant
     /// splits on UAX#29 word boundaries first, then applies
-    /// [`Self::normalize_token`] per word.
-    fn raw_tokens(&self, text: &str) -> Vec<String> {
+    /// [`Self::normalize_token`] per word. Each token has the bytes of
+    /// `text` it comes from, whatever normalization does to its length.
+    fn raw_tokens(&self, text: &str) -> Vec<SpannedToken> {
+        let normalize = |(start, word): (usize, &str)| {
+            SpannedToken::new(self.normalize_token(word), start..start + word.len())
+        };
         match self.active_tokenizer {
             Tokenizer::PisaEnglish => pisa_tokenize(text),
             Tokenizer::Lucene => self
                 .lucene
                 .as_ref()
                 .expect("Lucene tokenizer without a Lucene analyzer")
-                .tokens(text),
+                .spanned_tokens(text),
             Tokenizer::Icu => {
                 icu_words(self.icu.expect("ICU tokenizer without its segmenter"), text)
                     .into_iter()
-                    .map(|t| self.normalize_token(t))
+                    .map(normalize)
                     .collect()
             }
-            Tokenizer::Standard | Tokenizer::LuceneEnglish => text
-                .unicode_words()
-                .map(|t| self.normalize_token(t))
-                .collect(),
+            Tokenizer::Standard | Tokenizer::LuceneEnglish => {
+                text.unicode_word_indices().map(normalize).collect()
+            }
         }
     }
 
@@ -735,7 +813,7 @@ impl TextAnalyzer {
         self.raw_tokens(text)
             .into_iter()
             .enumerate()
-            .map(|(i, s)| (s, i as u32))
+            .map(|(i, t)| (t.text, i as u32))
             .filter(|(s, _)| !s.is_empty() && !self.is_pre_stem_stop_word(s))
             .collect()
     }
@@ -787,23 +865,53 @@ impl TextAnalyzer {
     /// indexing, see `query_stop_words`'s doc comment.
     /// Returns a map from TermIndex to TF (for boosting).
     pub fn analyze_query(&self, text: &str) -> HashMap<TermIndex, f32> {
-        let tokens = self.tokenize(text);
         let mut query: HashMap<TermIndex, f32> = HashMap::new();
-
-        for token in &tokens {
-            if self.query_stop_words.contains(token) {
-                continue;
-            }
-            let stemmed = self.stemmer.stem(token);
-            if self.is_post_stem_stop_word(&stemmed) {
-                continue;
-            }
-            if let Some(idx) = self.vocab.get(&stemmed) {
+        for token in self.query_tokens(text) {
+            if let Resolved::Term(idx) = token.resolved {
                 *query.entry(idx).or_insert(0.0) += 1.0;
             }
         }
-
         query
+    }
+
+    /// Every token of a query in text order -- stop words and unknown terms
+    /// included -- with the bytes of `text` it comes from. Counting the
+    /// [`Resolved::Term`] gives [`Self::analyze_query`] (same code path).
+    ///
+    /// Tokens may overlap (bigrams of the Lucene CJK analyzer) or share the
+    /// same bytes (Korean words analyzed into morphemes that are not
+    /// substrings of the word).
+    pub fn analyze_query_tokens(&self, text: &str) -> Vec<QueryToken> {
+        self.query_tokens(text).collect()
+    }
+
+    /// The query pipeline, shared by everything that analyzes a query
+    fn query_tokens<'s>(&'s self, text: &str) -> impl Iterator<Item = QueryToken> + 's {
+        self.raw_tokens(text)
+            .into_iter()
+            .map(|SpannedToken { text, span }| {
+                let (term, resolved) = if text.is_empty()
+                    || self.is_pre_stem_stop_word(&text)
+                    || self.query_stop_words.contains(&text)
+                {
+                    (text, Resolved::Stopword)
+                } else {
+                    let stemmed = self.stemmer.stem(&text);
+                    let resolved = if self.is_post_stem_stop_word(&stemmed) {
+                        Resolved::Stopword
+                    } else {
+                        self.vocab
+                            .get(&stemmed)
+                            .map_or(Resolved::Unknown, Resolved::Term)
+                    };
+                    (stemmed, resolved)
+                };
+                QueryToken {
+                    span,
+                    term,
+                    resolved,
+                }
+            })
     }
 
     /// Resolves a single matchop query token: [`Resolved::Stopword`] if
@@ -811,30 +919,50 @@ impl TextAnalyzer {
     /// [`Resolved::Term`] for its (first) term if in the vocabulary,
     /// [`Resolved::Unknown`] otherwise.
     ///
-    /// [`Resolved::Stopword`]: crate::query::Resolved::Stopword
-    /// [`Resolved::Term`]: crate::query::Resolved::Term
-    /// [`Resolved::Unknown`]: crate::query::Resolved::Unknown
-    pub fn resolve_query_token(&self, token: &str) -> crate::query::Resolved {
-        use crate::query::Resolved;
-        let mut unknown = false;
-        for tok in self.tokenize(token) {
-            if self.query_stop_words.contains(&tok) {
-                continue;
-            }
-            let stemmed = self.stemmer.stem(&tok);
-            if self.is_post_stem_stop_word(&stemmed) {
-                continue;
-            }
-            match self.vocab.get(&stemmed) {
-                Some(idx) => return Resolved::Term(idx),
-                None => unknown = true,
-            }
-        }
-        if unknown {
-            Resolved::Unknown
+    /// The other terms of the token, if any, are ignored by the search (see
+    /// [`Self::analyze_matchop`] to know which).
+    pub fn resolve_query_token(&self, token: &str) -> Resolved {
+        Self::resolve_leaf(&self.analyze_query_tokens(token)).0
+    }
+
+    /// How a matchop query token is resolved given its analysis (see
+    /// [`Self::resolve_query_token`]), and which of `tokens` gives its term
+    fn resolve_leaf(tokens: &[QueryToken]) -> (Resolved, Option<usize>) {
+        let known = |t: &QueryToken| matches!(t.resolved, Resolved::Term(_));
+        if let Some(ix) = tokens.iter().position(known) {
+            (tokens[ix].resolved, Some(ix))
+        } else if tokens.iter().any(|t| t.resolved == Resolved::Unknown) {
+            (Resolved::Unknown, None)
         } else {
-            Resolved::Stopword
+            (Resolved::Stopword, None)
         }
+    }
+
+    /// Parses a matchop query (see [`crate::query::parse_matchop`]) as the
+    /// search does, keeping which bytes of `text` give which operator and
+    /// which term. The terms in [`MatchopAnalysis::node`] are exactly those
+    /// of the tokens marked as used.
+    pub fn analyze_matchop(&self, text: &str) -> Result<MatchopAnalysis, QueryError> {
+        let parsed = parse_matchop_sources(text, &|tok| self.resolve_query_token(tok))?;
+        let mut tokens = Vec::new();
+        for leaf in parsed.leaves {
+            let leaf_tokens = self.analyze_query_tokens(&text[leaf.span.clone()]);
+            let (_, selected) = Self::resolve_leaf(&leaf_tokens);
+            for (ix, mut token) in leaf_tokens.into_iter().enumerate() {
+                token.span = leaf.span.start + token.span.start..leaf.span.start + token.span.end;
+                tokens.push(MatchopToken {
+                    token,
+                    parent: leaf.parent,
+                    weight: leaf.weight,
+                    used: leaf.used && selected == Some(ix),
+                });
+            }
+        }
+        Ok(MatchopAnalysis {
+            node: parsed.node,
+            operators: parsed.operators,
+            tokens,
+        })
     }
 
     /// Tokenize and stem text without vocabulary insertion (thread-safe).
@@ -1050,6 +1178,99 @@ mod tests {
         for (i, w) in words.iter().enumerate() {
             assert_eq!(analyzer.vocab().get(w), Some(i as TermIndex));
         }
+    }
+
+    /// Every token is reported with its original bytes, and counting the
+    /// known terms gives `analyze_query`
+    #[test]
+    fn test_analyze_query_tokens() {
+        let mut analyzer = TextAnalyzer::with_stop_words(
+            Box::new(crate::vocab::stemmer::PorterStemmer::new()),
+            &["the"],
+        );
+        analyzer.set_tokenizer(Tokenizer::LuceneEnglish).unwrap();
+        analyzer.analyze_doc("boil eggs king");
+        analyzer.set_query_stop_words(&["king"]);
+
+        let check = |text: &str, expected: &[(&str, &str, Resolved)]| {
+            let tokens = analyzer.analyze_query_tokens(text);
+            let got: Vec<_> = tokens
+                .iter()
+                .map(|t| (&text[t.span.clone()], t.term.as_str(), t.resolved))
+                .collect();
+            assert_eq!(got, expected);
+            let mut counts = HashMap::new();
+            for t in &tokens {
+                if let Resolved::Term(ix) = t.resolved {
+                    *counts.entry(ix).or_insert(0.0) += 1.0;
+                }
+            }
+            assert_eq!(counts, analyzer.analyze_query(text));
+        };
+        check("", &[]);
+        check(
+            // The lowercase of "İ" is longer
+            "İé Boiling-EGG's the egg.boil King’s egg",
+            &[
+                ("İé", "i\u{307}é", Resolved::Unknown),
+                ("Boiling", "boil", Resolved::Term(0)),
+                ("EGG's", "egg", Resolved::Term(1)),
+                ("the", "the", Resolved::Stopword),
+                ("egg.boil", "egg.boil", Resolved::Unknown),
+                ("King’s", "king", Resolved::Stopword),
+                ("egg", "egg", Resolved::Term(1)),
+            ],
+        );
+    }
+
+    /// PISA tokens have the bytes of the whole match, even truncated
+    #[test]
+    fn test_pisa_spans() {
+        let text = "é don't U.S.A. x";
+        let got: Vec<_> = pisa_tokenize(text)
+            .into_iter()
+            .map(|t| (t.text, &text[t.span]))
+            .collect();
+        let expected = [("don", "don't"), ("usa", "U.S.A."), ("x", "x")];
+        assert_eq!(got, expected.map(|(t, s)| (t.to_string(), s)));
+    }
+
+    /// Only the first known term of a matchop word is searched
+    #[test]
+    fn test_analyze_matchop() {
+        let mut analyzer = TextAnalyzer::with_stop_words(Box::new(NoStemmer), &["the"]);
+        analyzer.analyze_doc("boil egg");
+        let text = "é #combine:0=2(the-zork-boil-egg #1(egg zork))";
+        let analysis = analyzer.analyze_matchop(text).unwrap();
+        assert_eq!(
+            analysis.node,
+            QueryNode::Combine {
+                children: vec![(
+                    2.0,
+                    QueryNode::Term {
+                        term: 0,
+                        weight: 1.0
+                    }
+                )]
+            }
+        );
+        let got: Vec<_> = analysis
+            .tokens
+            .iter()
+            .map(|t| (&text[t.token.span.clone()], t.parent, t.weight, t.used))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("é", None, 1.0, false),
+                ("the", Some(0), 2.0, false),
+                ("zork", Some(0), 2.0, false),
+                ("boil", Some(0), 2.0, true),
+                ("egg", Some(0), 2.0, false),
+                ("egg", Some(1), 1.0, false),
+                ("zork", Some(1), 1.0, false),
+            ]
+        );
     }
 
     #[test]

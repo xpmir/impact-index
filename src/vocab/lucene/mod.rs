@@ -20,6 +20,7 @@ pub mod morph;
 mod stemmers;
 mod util;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rust_stemmers::{Algorithm, Stemmer as RustStemmer};
@@ -28,6 +29,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use self::morph::{MorphDictionary, Morphology};
 use self::stemmers::*;
 use self::util::{c, from_term, len16, lowercase, to_term};
+use super::analyzer::SpannedToken;
 use super::stemmer::Stemmer;
 
 /// A Lucene language analyzer
@@ -216,10 +218,10 @@ struct Tok {
     kind: TokenType,
 }
 
-/// `StandardTokenizer` (UAX#29 words). Too long tokens are skipped (`None`,
-/// keeping a position gap), like Lucene
-fn standard_tokens(text: &str) -> Vec<Option<Tok>> {
-    let mut out: Vec<Option<Tok>> = Vec::new();
+/// `StandardTokenizer` (UAX#29 words). Too long tokens are skipped (empty
+/// text, keeping a position gap), like Lucene
+fn standard_tokens(text: &str) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
     // Lucene's tokenizer also breaks Arabic-script words at ZWNJ
     let words = text.split_word_bound_indices().flat_map(|(start, word)| {
         let mut pieces = Vec::new();
@@ -249,7 +251,7 @@ fn standard_tokens(text: &str) -> Vec<Option<Tok>> {
             .chars()
             .all(|ch| is_southeast_asian(ch as u32) || is_mark(ch))
         {
-            if let Some(Some(prev)) = out.last_mut() {
+            if let Some(prev) = out.last_mut() {
                 if prev.end == start
                     && prev
                         .text
@@ -262,18 +264,16 @@ fn standard_tokens(text: &str) -> Vec<Option<Tok>> {
                 }
             }
         }
-        out.push(Some(Tok {
+        out.push(Tok {
             text: word.to_string(),
             start,
             end,
             kind: token_type(word),
-        }));
+        });
     }
     for t in out.iter_mut() {
-        if t.as_ref()
-            .is_some_and(|t| len16(&t.text) > MAX_TOKEN_LENGTH)
-        {
-            *t = None;
+        if len16(&t.text) > MAX_TOKEN_LENGTH {
+            t.text.clear();
         }
     }
     out
@@ -288,22 +288,23 @@ fn is_java_whitespace(ch: char) -> bool {
 }
 
 /// `WhitespaceTokenizer` (tokens longer than 255 chars are split)
-fn whitespace_tokens(text: &str) -> Vec<String> {
+fn whitespace_tokens(text: &str) -> Vec<SpannedToken> {
     let mut out = Vec::new();
-    for word in text.split(is_java_whitespace).filter(|w| !w.is_empty()) {
-        let mut current = String::new();
-        let mut n = 0;
-        for ch in word.chars() {
-            let l = ch.len_utf16();
-            if n + l > MAX_TOKEN_LENGTH {
-                out.push(std::mem::take(&mut current));
-                n = 0;
-            }
-            current.push(ch);
-            n += l;
+    // Start and length (UTF-16 code units) of the current token
+    let mut start: Option<usize> = None;
+    let mut n = 0;
+    for (i, ch) in text.char_indices() {
+        let space = is_java_whitespace(ch);
+        if space || n + ch.len_utf16() > MAX_TOKEN_LENGTH {
+            out.extend(start.take().map(|s| SpannedToken::new(&text[s..i], s..i)));
+            n = 0;
         }
-        out.push(current);
+        if !space {
+            start.get_or_insert(i);
+            n += ch.len_utf16();
+        }
     }
+    out.extend(start.map(|s| SpannedToken::new(&text[s..], s..text.len())));
     out
 }
 
@@ -313,7 +314,10 @@ fn whitespace_tokens(text: &str) -> Vec<String> {
 ///
 /// The dictionary model is the closest to the JDK's (the LSTM one is further
 /// off on MIRACL Thai)
-fn thai_tokens(segmenter: icu_segmenter::WordSegmenterBorrowed<'_>, text: &str) -> Vec<String> {
+fn thai_tokens(
+    segmenter: icu_segmenter::WordSegmenterBorrowed<'_>,
+    text: &str,
+) -> Vec<SpannedToken> {
     let mut words = Vec::new();
     let mut last = 0;
     for boundary in segmenter.segment_str(text) {
@@ -321,21 +325,16 @@ fn thai_tokens(segmenter: icu_segmenter::WordSegmenterBorrowed<'_>, text: &str) 
             // The JDK's word iterator also breaks between letters/digits and
             // other characters (e.g. "__word__")
             let segment = &text[last..boundary];
-            let mut run = String::new();
-            for ch in segment.chars() {
-                let alnum = ch.is_alphanumeric() || is_mark(ch);
-                if !alnum && !run.is_empty() {
-                    words.push(std::mem::take(&mut run));
-                } else if alnum && (run.is_empty() && is_mark(ch)) {
-                    continue;
-                }
-                if alnum {
-                    run.push(ch);
+            let mut run: Option<usize> = None;
+            for (i, ch) in segment.char_indices() {
+                let i = last + i;
+                if !ch.is_alphanumeric() && !is_mark(ch) {
+                    words.extend(run.take().map(|s| SpannedToken::new(&text[s..i], s..i)));
+                } else if run.is_none() && !is_mark(ch) {
+                    run = Some(i);
                 }
             }
-            if !run.is_empty() {
-                words.push(run);
-            }
+            words.extend(run.map(|s| SpannedToken::new(&text[s..boundary], s..boundary)));
             last = boundary;
         }
     }
@@ -363,9 +362,15 @@ const KANA_COMBINE_HALF_VOICED: [u8; 88] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// `CJKWidthFilter`
-fn cjk_width(token: &str) -> String {
+/// `CJKWidthFilter`. Also returns the bytes of `token` that each character
+/// comes from (two characters when a halfwidth voice mark is combined)
+fn cjk_width(token: &str) -> (String, Vec<Range<usize>>) {
     let mut s = to_term(token);
+    // One span per UTF-16 code unit
+    let mut spans: Vec<Range<usize>> = Vec::with_capacity(s.len());
+    for (i, ch) in token.char_indices() {
+        spans.extend(std::iter::repeat_n(i..i + ch.len_utf8(), ch.len_utf16()));
+    }
     let mut i = 0;
     while i < s.len() {
         let ch = s[i];
@@ -388,48 +393,57 @@ fn cjk_width(token: &str) -> String {
             };
             if combined {
                 s.remove(i);
+                spans[i - 1].end = spans.remove(i).end;
                 continue;
             }
             s[i] = KANA_NORM[(ch - 0xFF65) as usize];
         }
         i += 1;
     }
-    from_term(&s)
+    let text = from_term(&s);
+    let mut unit = 0;
+    let spans = text
+        .chars()
+        .map(|ch| {
+            let span = spans[unit].clone();
+            unit += ch.len_utf16();
+            span
+        })
+        .collect();
+    (text, spans)
 }
 
 /// `CJKBigramFilter` (all four scripts, no unigrams): adjacent CJK tokens
 /// are joined and split into overlapping bigrams; a lone CJK character is
-/// kept as a unigram
-fn cjk_bigrams(tokens: Vec<Option<Tok>>) -> Vec<String> {
+/// kept as a unigram. Tokens come with the spans of their characters,
+/// relative to the token (see [`cjk_width`])
+fn cjk_bigrams(tokens: impl Iterator<Item = (Tok, Vec<Range<usize>>)>) -> Vec<SpannedToken> {
     let mut out = Vec::new();
-    let mut run: Vec<char> = Vec::new();
+    let mut run: Vec<(char, Range<usize>)> = Vec::new();
     let mut last_end = usize::MAX;
-    let flush = |run: &mut Vec<char>, out: &mut Vec<String>| {
-        match run.len() {
-            0 => {}
-            1 => out.push(run[0].to_string()),
-            n => {
-                for i in 0..n - 1 {
-                    out.push([run[i], run[i + 1]].iter().collect());
+    let flush = |run: &mut Vec<(char, Range<usize>)>, out: &mut Vec<SpannedToken>| {
+        match &run[..] {
+            [] => {}
+            [(ch, span)] => out.push(SpannedToken::new(*ch, span.clone())),
+            chars => {
+                for pair in chars.windows(2) {
+                    let text: String = pair.iter().map(|(ch, _)| ch).collect();
+                    out.push(SpannedToken::new(text, pair[0].1.start..pair[1].1.end));
                 }
             }
         }
         run.clear();
     };
-    for tok in tokens {
-        let Some(tok) = tok else {
+    for (tok, spans) in tokens {
+        if tok.text.is_empty() || tok.kind == TokenType::Other {
             flush(&mut run, &mut out);
-            out.push(String::new());
-            continue;
-        };
-        if tok.kind == TokenType::Other {
-            flush(&mut run, &mut out);
-            out.push(tok.text);
+            out.push(SpannedToken::new(tok.text, tok.start..tok.end));
         } else {
             if tok.start != last_end {
                 flush(&mut run, &mut out);
             }
-            run.extend(tok.text.chars());
+            let spans = spans.iter().map(|s| tok.start + s.start..tok.start + s.end);
+            run.extend(tok.text.chars().zip(spans));
             last_end = tok.end;
         }
     }
@@ -524,11 +538,26 @@ impl LuceneChain {
     /// Tokens before the stop filter, in order; removed tokens are empty
     /// strings (so that positions keep gaps)
     pub fn tokens(&self, text: &str) -> Vec<String> {
+        let tokens = self.spanned_tokens(text).into_iter();
+        tokens.map(|t| t.text).collect()
+    }
+
+    /// [`Self::tokens`], with the bytes of `text` each one comes from.
+    /// Exact, except for the morphemes of some Korean words (see
+    /// [`Morphology::tokens`]), which all have the span of the word
+    pub fn spanned_tokens(&self, text: &str) -> Vec<SpannedToken> {
         use LuceneLanguage::*;
-        let standard = |f: &dyn Fn(&str) -> String| -> Vec<String> {
+        let standard = |f: &dyn Fn(&str) -> String| -> Vec<SpannedToken> {
             standard_tokens(text)
                 .into_iter()
-                .map(|t| t.map(|t| f(&t.text)).unwrap_or_default())
+                .map(|t| {
+                    let term = if t.text.is_empty() {
+                        String::new()
+                    } else {
+                        f(&t.text)
+                    };
+                    SpannedToken::new(term, t.start..t.end)
+                })
                 .collect()
         };
         let mut tokens = match self.language {
@@ -560,28 +589,22 @@ impl LuceneChain {
             German | Spanish | Finnish | Indonesian | Russian => standard(&lowercase),
             French => standard(&|t| lowercase(&french_elision(t))),
             Thai => thai_tokens(self.thai.expect("Thai without its segmenter"), text)
-                .iter()
-                .map(|t| util::decimal_digits(&lowercase(t)))
+                .into_iter()
+                .map(|t| SpannedToken::new(util::decimal_digits(&lowercase(&t.text)), t.span))
                 .collect(),
-            Cjk => {
-                let tokens = standard_tokens(text)
-                    .into_iter()
-                    .map(|t| {
-                        t.map(|mut t| {
-                            t.text = lowercase(&cjk_width(&t.text));
-                            t
-                        })
-                    })
-                    .collect();
-                cjk_bigrams(tokens)
-            }
+            Cjk => cjk_bigrams(standard_tokens(text).into_iter().map(|mut t| {
+                let (width, spans) = cjk_width(&t.text);
+                // One character for each one (simple case mapping)
+                t.text = lowercase(&width);
+                (t, spans)
+            })),
             Japanese | Korean => self.morphology.as_ref().unwrap().tokens(text),
             Whitespace => whitespace_tokens(text),
         };
         // Lucene's filters drop tokens that become empty
         if self.language == Korean {
             for t in tokens.iter_mut() {
-                *t = lowercase(t);
+                t.text = lowercase(&t.text);
             }
         }
         tokens
@@ -670,6 +693,59 @@ mod tests {
         assert_eq!(
             analyze(LuceneLanguage::Cjk, "中 ＡＢＣ 国家"),
             ["中", "abc", "国家"]
+        );
+    }
+
+    /// Offsets are those of the original characters, for overlapping
+    /// bigrams and when the width filter merges two characters (letter and
+    /// halfwidth voice mark)
+    #[test]
+    fn test_cjk_spans() {
+        assert_eq!(
+            cjk_width("ｶﾞｷ𠀋"),
+            ("ガキ𠀋".into(), vec![0..6, 6..9, 9..13])
+        );
+
+        let text = "é 水煮蛋 ｶﾞｷ ｶｷ𠀋水 Ａb";
+        let tokens = LuceneChain::new(LuceneLanguage::Cjk, None)
+            .unwrap()
+            .spanned_tokens(text);
+        let got: Vec<(&str, &str)> = tokens
+            .iter()
+            .map(|t| (t.text.as_str(), &text[t.span.clone()]))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("é", "é"),
+                ("水煮", "水煮"),
+                ("煮蛋", "煮蛋"),
+                ("ガキ", "ｶﾞｷ"),
+                ("カキ", "ｶｷ"),
+                ("キ𠀋", "ｷ𠀋"),
+                ("𠀋水", "𠀋水"),
+                ("ab", "Ａb"),
+            ]
+        );
+    }
+
+    /// Too long tokens: skipped by `StandardTokenizer`, split by
+    /// `WhitespaceTokenizer`
+    #[test]
+    fn test_long_token_spans() {
+        let text = format!("é {} b", "a".repeat(300));
+        let spans = |language| -> Vec<(usize, Range<usize>)> {
+            let chain = LuceneChain::new(language, None).unwrap();
+            let tokens = chain.spanned_tokens(&text).into_iter();
+            tokens.map(|t| (t.text.len(), t.span)).collect()
+        };
+        assert_eq!(
+            spans(LuceneLanguage::German),
+            [(2, 0..2), (0, 3..303), (1, 304..305)]
+        );
+        assert_eq!(
+            spans(LuceneLanguage::Whitespace),
+            [(2, 0..2), (255, 3..258), (45, 258..303), (1, 304..305)]
         );
     }
 

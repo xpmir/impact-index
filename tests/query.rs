@@ -18,7 +18,9 @@ use impact_index::compress::CompressionTransform;
 use impact_index::docmeta::DocMetadata;
 use impact_index::index::{BlockTermImpactIterator, SparseIndex};
 use impact_index::query::{evaluate, parse_matchop, search_maxscore_query, search_wand_query};
-use impact_index::query::{parse_matchop_with, QueryError, QueryNode, Resolved};
+use impact_index::query::{
+    parse_matchop_sources, parse_matchop_with, Operator, QueryError, QueryNode, Resolved,
+};
 use impact_index::scoring::bm25::BM25Scoring;
 use impact_index::scoring::{ScoredIndex, ScoringModel};
 use impact_index::search::maxscore::{search_maxscore, MaxScoreOptions};
@@ -1191,6 +1193,69 @@ fn test_parse_stopword_skipped_inside_phrase() {
             term: 1,
             weight: 1.0
         }
+    );
+}
+
+/// Operators and terms are located in the query string, dropped ones
+/// included
+#[test]
+fn test_parse_sources() {
+    let resolve = |tok: &str| match tok {
+        "a" => Resolved::Term(1),
+        "the" => Resolved::Stopword,
+        _ => Resolved::Unknown,
+    };
+    let text = "é #combine:1=3( the #band(a #syn(a zork)) ) #uw4(a #1)";
+    assert!(parse_matchop_sources(text, &resolve).is_err());
+
+    let text = "é #combine:1=3( the #band(a #syn(a zork)) ) #uw4(a zork)";
+    let parsed = parse_matchop_sources(text, &resolve).unwrap();
+    assert_eq!(parsed.node, parse_matchop_with(text, &resolve).unwrap());
+
+    let operators: Vec<_> = parsed
+        .operators
+        .iter()
+        .map(|o| {
+            (
+                o.operator,
+                &text[o.span.clone()],
+                o.parent,
+                o.weight,
+                o.used,
+            )
+        })
+        .collect();
+    assert_eq!(
+        operators,
+        [
+            (
+                Operator::Combine,
+                "#combine:1=3( the #band(a #syn(a zork)) )",
+                None,
+                1.0,
+                true
+            ),
+            (Operator::Band, "#band(a #syn(a zork))", Some(0), 3.0, true),
+            (Operator::Syn, "#syn(a zork)", Some(1), 1.0, true),
+            (Operator::Window(4), "#uw4(a zork)", None, 1.0, false),
+        ]
+    );
+    let leaves: Vec<_> = parsed
+        .leaves
+        .iter()
+        .map(|l| (&text[l.span.clone()], l.parent, l.weight, l.used))
+        .collect();
+    assert_eq!(
+        leaves,
+        [
+            ("é", None, 1.0, false),
+            ("the", Some(0), 1.0, false),
+            ("a", Some(1), 1.0, true),
+            ("a", Some(2), 1.0, true),
+            ("zork", Some(2), 1.0, false),
+            ("a", Some(3), 1.0, false),
+            ("zork", Some(3), 1.0, false),
+        ]
     );
 }
 

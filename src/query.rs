@@ -15,6 +15,7 @@
 //! composite's bounds.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::base::TermIndex;
 use crate::index::{BlockTermImpactIterator, SparseIndex};
@@ -464,26 +465,115 @@ pub fn parse_matchop_with(
     text: &str,
     resolve: &dyn Fn(&str) -> Resolved,
 ) -> Result<QueryNode, QueryError> {
+    parse_matchop_sources(text, resolve).map(|parsed| parsed.node)
+}
+
+/// Operator of a parsed matchop query (see [`OperatorSource`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    /// `#combine`
+    Combine,
+    /// `#syn`
+    Syn,
+    /// `#band`
+    Band,
+    /// `#1`
+    Phrase,
+    /// `#uwN`, with its width `N`
+    Window(u32),
+}
+
+/// Where an operator comes from in a matchop query string
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperatorSource {
+    /// The operator
+    pub operator: Operator,
+    /// Its bytes in the query string, from `#` to the closing parenthesis
+    pub span: Range<usize>,
+    /// Enclosing operator (index in [`MatchopSources::operators`]), `None`
+    /// at the top level
+    pub parent: Option<usize>,
+    /// Its weight in the parent `#combine` (1 elsewhere)
+    pub weight: f32,
+    /// Whether it is part of the resulting [`QueryNode`]: false if it, or an
+    /// operator around it, is dropped (see [`parse_matchop`])
+    pub used: bool,
+}
+
+/// Where a term token comes from in a matchop query string
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeafSource {
+    /// How the token was resolved
+    pub resolved: Resolved,
+    /// Its bytes in the query string
+    pub span: Range<usize>,
+    /// Enclosing operator, see [`OperatorSource::parent`]
+    pub parent: Option<usize>,
+    /// Its weight in the parent `#combine` (1 elsewhere)
+    pub weight: f32,
+    /// Whether its term is part of the resulting [`QueryNode`]
+    pub used: bool,
+}
+
+/// A parsed matchop query with the origin of its parts (see
+/// [`parse_matchop_sources`])
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchopSources {
+    /// The query
+    pub node: QueryNode,
+    /// Operators in text order, so that parents come before their children
+    pub operators: Vec<OperatorSource>,
+    /// Term tokens in text order
+    pub leaves: Vec<LeafSource>,
+}
+
+/// [`parse_matchop_with`], also returning which part of `text` each operator
+/// and each term comes from, including those that are dropped.
+pub fn parse_matchop_sources(
+    text: &str,
+    resolve: &dyn Fn(&str) -> Resolved,
+) -> Result<MatchopSources, QueryError> {
     let tokens = tokenize(text);
     let mut parser = Parser {
         tokens,
         pos: 0,
         resolve,
+        parent: None,
+        operators: Vec::new(),
+        leaves: Vec::new(),
     };
     let node = parser.parse_top_level()?;
-    if parser.pos != parser.tokens.len() {
+    if let Some(trailing) = parser.peek() {
         return Err(QueryError::Parse(format!(
             "unexpected trailing token '{}'",
-            parser.tokens[parser.pos]
+            trailing
         )));
     }
-    Ok(node)
+
+    // What is inside a dropped operator is dropped too
+    let Parser {
+        mut operators,
+        mut leaves,
+        ..
+    } = parser;
+    for ix in 0..operators.len() {
+        operators[ix].used &= operators[ix].parent.is_none_or(|p| operators[p].used);
+    }
+    for leaf in leaves.iter_mut() {
+        leaf.used &= leaf.parent.is_none_or(|p| operators[p].used);
+    }
+    Ok(MatchopSources {
+        node,
+        operators,
+        leaves,
+    })
 }
 
 /// Splits `text` into `(`, `)`, and whitespace-separated word tokens (a
 /// word run stops at whitespace or a paren, so `#combine(a` tokenizes as
-/// `["#combine", "(", "a"]` with no space required before `(`).
-fn tokenize(text: &str) -> Vec<&str> {
+/// `["#combine", "(", "a"]` with no space required before `(`). Each token
+/// comes with its byte offset.
+fn tokenize(text: &str) -> Vec<(usize, &str)> {
     let mut tokens = Vec::new();
     let mut chars = text.char_indices().peekable();
     while let Some(&(i, c)) = chars.peek() {
@@ -492,7 +582,7 @@ fn tokenize(text: &str) -> Vec<&str> {
             continue;
         }
         if c == '(' || c == ')' {
-            tokens.push(&text[i..i + c.len_utf8()]);
+            tokens.push((i, &text[i..i + c.len_utf8()]));
             chars.next();
             continue;
         }
@@ -506,15 +596,19 @@ fn tokenize(text: &str) -> Vec<&str> {
             end = j + c2.len_utf8();
             chars.next();
         }
-        tokens.push(&text[start..end]);
+        tokens.push((start, &text[start..end]));
     }
     tokens
 }
 
 struct Parser<'a, 'r> {
-    tokens: Vec<&'a str>,
+    tokens: Vec<(usize, &'a str)>,
     pos: usize,
     resolve: &'r dyn Fn(&str) -> Resolved,
+    /// Operator being parsed (index in `operators`)
+    parent: Option<usize>,
+    operators: Vec<OperatorSource>,
+    leaves: Vec<LeafSource>,
 }
 
 /// Outcome of parsing one node.
@@ -534,7 +628,39 @@ impl Parsed {
 
 impl<'a, 'r> Parser<'a, 'r> {
     fn peek(&self) -> Option<&'a str> {
-        self.tokens.get(self.pos).copied()
+        self.tokens.get(self.pos).map(|(_, t)| *t)
+    }
+
+    /// Bytes of the last token returned by [`Self::next`]
+    fn last_span(&self) -> Range<usize> {
+        let (start, tok) = self.tokens[self.pos - 1];
+        start..start + tok.len()
+    }
+
+    /// Resolves the last token returned by [`Self::next`] as a term
+    fn resolve_leaf(&mut self, tok: &str, weight: f32) -> Resolved {
+        let resolved = (self.resolve)(tok);
+        self.leaves.push(LeafSource {
+            resolved,
+            span: self.last_span(),
+            parent: self.parent,
+            weight,
+            used: matches!(resolved, Resolved::Term(_)),
+        });
+        resolved
+    }
+
+    /// Starts an operator, whose name is the last token returned by
+    /// [`Self::next`]; closed by [`Self::parse_node`]
+    fn open(&mut self, operator: Operator, weight: f32) {
+        self.operators.push(OperatorSource {
+            operator,
+            span: self.last_span(),
+            parent: self.parent,
+            weight,
+            used: true,
+        });
+        self.parent = Some(self.operators.len() - 1);
     }
 
     fn next(&mut self) -> Option<&'a str> {
@@ -564,7 +690,7 @@ impl<'a, 'r> Parser<'a, 'r> {
     fn parse_top_level(&mut self) -> Result<QueryNode, QueryError> {
         let mut children = Vec::new();
         while self.peek().is_some() && self.peek() != Some(")") {
-            if let Parsed::Node(node) = self.parse_node()? {
+            if let Parsed::Node(node) = self.parse_node(1.0)? {
                 children.push((1.0f32, node));
             }
         }
@@ -577,15 +703,22 @@ impl<'a, 'r> Parser<'a, 'r> {
 
     /// Parses one node: an operator (`#...`) or a bare term (see
     /// [`Parsed`] and [`parse_matchop`]'s doc comment for dropping rules).
-    fn parse_node(&mut self) -> Result<Parsed, QueryError> {
+    /// `weight` is its weight in the enclosing `#combine`.
+    fn parse_node(&mut self, weight: f32) -> Result<Parsed, QueryError> {
         let tok = self
             .peek()
             .ok_or_else(|| QueryError::Parse("unexpected end of input".to_string()))?;
         if let Some(stripped) = tok.strip_prefix('#') {
-            Ok(Parsed::from_option(self.parse_op(stripped)?))
+            let outer = self.parent;
+            let node = self.parse_op(stripped, weight)?;
+            if let Some(ix) = std::mem::replace(&mut self.parent, outer) {
+                self.operators[ix].span.end = self.last_span().end;
+                self.operators[ix].used = node.is_some();
+            }
+            Ok(Parsed::from_option(node))
         } else {
             self.next();
-            Ok(match (self.resolve)(tok) {
+            Ok(match self.resolve_leaf(tok, weight) {
                 Resolved::Term(term) => Parsed::Node(QueryNode::Term { term, weight: 1.0 }),
                 Resolved::Stopword => Parsed::Skip,
                 Resolved::Unknown => Parsed::Fail,
@@ -596,7 +729,7 @@ impl<'a, 'r> Parser<'a, 'r> {
     /// Parses one operator node, `name` being the `#`-prefixed token with
     /// the leading `#` already stripped (so `#combine:0=2` -> `name ==
     /// "combine:0=2"`).
-    fn parse_op(&mut self, name: &str) -> Result<Option<QueryNode>, QueryError> {
+    fn parse_op(&mut self, name: &str, weight: f32) -> Result<Option<QueryNode>, QueryError> {
         let full_tok = self.next().expect("caller peeked this token");
         let mut parts = name.split(':');
         let op = parts.next().unwrap_or("");
@@ -623,12 +756,13 @@ impl<'a, 'r> Parser<'a, 'r> {
                     weights.insert(idx, w);
                 }
 
+                self.open(Operator::Combine, weight);
                 self.expect("(")?;
                 let mut children = Vec::new();
                 let mut ix = 0usize;
                 while self.peek().is_some() && self.peek() != Some(")") {
-                    if let Parsed::Node(node) = self.parse_node()? {
-                        let w = weights.get(&ix).copied().unwrap_or(1.0);
+                    let w = weights.get(&ix).copied().unwrap_or(1.0);
+                    if let Parsed::Node(node) = self.parse_node(w)? {
                         children.push((w, node));
                     }
                     ix += 1;
@@ -643,6 +777,7 @@ impl<'a, 'r> Parser<'a, 'r> {
             }
 
             "syn" => {
+                self.open(Operator::Syn, weight);
                 self.expect("(")?;
                 let terms = self.parse_term_list_drop_unresolved("#syn")?;
                 self.expect(")")?;
@@ -654,11 +789,12 @@ impl<'a, 'r> Parser<'a, 'r> {
             }
 
             "band" => {
+                self.open(Operator::Band, weight);
                 self.expect("(")?;
                 let mut children = Vec::new();
                 let mut all_present = true;
                 while self.peek().is_some() && self.peek() != Some(")") {
-                    match self.parse_node()? {
+                    match self.parse_node(1.0)? {
                         Parsed::Node(node) => children.push(node),
                         Parsed::Skip => {}
                         Parsed::Fail => all_present = false,
@@ -674,6 +810,7 @@ impl<'a, 'r> Parser<'a, 'r> {
             }
 
             "1" => {
+                self.open(Operator::Phrase, weight);
                 self.expect("(")?;
                 let terms = self.parse_term_list_all_or_none("#1")?;
                 self.expect(")")?;
@@ -696,6 +833,7 @@ impl<'a, 'r> Parser<'a, 'r> {
                         width, full_tok
                     )));
                 }
+                self.open(Operator::Window(width), weight);
                 self.expect("(")?;
                 let terms = self.parse_term_list_all_or_none(op)?;
                 self.expect(")")?;
@@ -728,7 +866,7 @@ impl<'a, 'r> Parser<'a, 'r> {
                     tok, op_name
                 )));
             }
-            if let Resolved::Term(t) = (self.resolve)(tok) {
+            if let Resolved::Term(t) = self.resolve_leaf(tok, 1.0) {
                 terms.push(t);
             }
         }
@@ -752,7 +890,7 @@ impl<'a, 'r> Parser<'a, 'r> {
                     tok, op_name
                 )));
             }
-            match (self.resolve)(tok) {
+            match self.resolve_leaf(tok, 1.0) {
                 Resolved::Term(t) => terms.push(t),
                 Resolved::Stopword => {}
                 Resolved::Unknown => all_resolved = false,

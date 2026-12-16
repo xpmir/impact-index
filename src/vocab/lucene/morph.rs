@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 #[cfg(feature = "analysis-cjk")]
 use std::collections::HashSet;
+#[cfg(feature = "analysis-cjk")]
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -17,6 +19,8 @@ use lindera::dictionary::load_fs_dictionary;
 use lindera::mode::{Mode, Penalty};
 #[cfg(feature = "analysis-cjk")]
 use lindera::segmenter::Segmenter;
+
+use crate::vocab::analyzer::SpannedToken;
 
 /// Morphological dictionaries
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -271,7 +275,12 @@ impl Morphology {
 
     /// Tokens up to (and excluding) the stop word filter; POS-filtered
     /// tokens are returned as empty strings (keeping their position)
-    pub fn tokens(&self, text: &str) -> Vec<String> {
+    ///
+    /// Each token has the bytes of `text` it comes from. The morphemes of a
+    /// Korean word have their own bytes if the word is their concatenation;
+    /// otherwise (contracted or inflected forms) no part of the word can be
+    /// attributed to a morpheme, and they all have the bytes of the word.
+    pub fn tokens(&self, text: &str) -> Vec<SpannedToken> {
         let mut tokens = match self.segmenter.segment(text.into()) {
             Ok(tokens) => tokens,
             Err(e) => {
@@ -282,15 +291,20 @@ impl Morphology {
         let mut out = Vec::with_capacity(tokens.len());
         for token in tokens.iter_mut() {
             let surface = token.surface.to_string();
+            let span = token.byte_start..token.byte_end;
+            debug_assert_eq!(text.get(span.clone()), Some(surface.as_str()));
             let details: Vec<String> = token.details().iter().map(|s| s.to_string()).collect();
             // Kuromoji/Nori never group punctuation and other characters in
             // an unknown word: split at changes, and discard punctuation
             let pieces = split_punctuation(&surface);
             if pieces.len() > 1 {
+                let mut start = span.start;
                 for piece in pieces {
+                    let end = start + piece.len();
                     if !piece.starts_with(is_punctuation) {
-                        out.push(piece.to_string());
+                        out.push(SpannedToken::new(piece, start..end));
                     }
+                    start = end;
                 }
                 continue;
             }
@@ -300,8 +314,10 @@ impl Morphology {
                 _ => {}
             }
             match self.dictionary {
-                MorphDictionary::Ipadic => out.push(self.japanese(surface, &details)),
-                MorphDictionary::KoDic => self.korean(surface, &details, &mut out),
+                MorphDictionary::Ipadic => {
+                    out.push(SpannedToken::new(self.japanese(surface, &details), span))
+                }
+                MorphDictionary::KoDic => self.korean(surface, span, &details, &mut out),
             }
         }
         out
@@ -326,25 +342,41 @@ impl Morphology {
 
     /// Nori decompounding (DISCARD), `KoreanPartOfSpeechStopFilter`, then
     /// `KoreanReadingFormFilter`
-    fn korean(&self, surface: String, details: &[String], out: &mut Vec<String>) {
+    fn korean(
+        &self,
+        surface: String,
+        span: Range<usize>,
+        details: &[String],
+        out: &mut Vec<SpannedToken>,
+    ) {
         let get = |i: usize| details.get(i).map(|s| s.as_str()).unwrap_or("*");
         let pos_type = get(4);
         let expression = get(7);
         if pos_type != "*" && expression != "*" {
             // Inflect / Compound / Preanalysis: output the morphemes
-            for morpheme in expression.split('+') {
-                let mut parts = morpheme.split('/');
-                let (Some(form), Some(tag)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                if form.is_empty() {
-                    continue;
-                }
-                out.push(if self.stop_tags.contains(tag) {
-                    String::new()
+            let morphemes: Vec<(&str, &str)> = expression
+                .split('+')
+                .filter_map(|morpheme| {
+                    let mut parts = morpheme.split('/');
+                    Some((parts.next()?, parts.next()?))
+                })
+                .filter(|(form, _)| !form.is_empty())
+                .collect();
+            let exact = morphemes.iter().map(|(form, _)| *form).collect::<String>() == surface;
+            let mut start = span.start;
+            for (form, tag) in morphemes {
+                let text = if self.stop_tags.contains(tag) {
+                    ""
                 } else {
-                    form.to_string()
-                });
+                    form
+                };
+                let morpheme_span = if exact {
+                    start..start + form.len()
+                } else {
+                    span.clone()
+                };
+                start = morpheme_span.end;
+                out.push(SpannedToken::new(text, morpheme_span));
             }
             return;
         }
@@ -354,13 +386,13 @@ impl Morphology {
             first => first,
         };
         if self.stop_tags.contains(left_pos) {
-            out.push(String::new());
+            out.push(SpannedToken::new("", span));
             return;
         }
         // Reading form (hangul reading of hanja), for dictionary words
         match get(3) {
-            "*" => out.push(surface),
-            reading => out.push(reading.to_string()),
+            "*" => out.push(SpannedToken::new(surface, span)),
+            reading => out.push(SpannedToken::new(reading, span)),
         }
     }
 }
@@ -404,7 +436,7 @@ impl Morphology {
     }
 
     /// Never called: a `Morphology` cannot be created without `analysis-cjk`
-    pub fn tokens(&self, _text: &str) -> Vec<String> {
+    pub fn tokens(&self, _text: &str) -> Vec<SpannedToken> {
         unreachable!("no morphological analysis without the analysis-cjk feature")
     }
 }

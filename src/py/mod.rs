@@ -26,7 +26,7 @@ use crate::docstore;
 use crate::scoring::bm25::{BM25Scoring, Bm25IdfVariant};
 use crate::scoring::ScoredIndex;
 use crate::transforms::split::SplitIndexTransform;
-use crate::vocab::analyzer::TextAnalyzer;
+use crate::vocab::analyzer::{QueryToken, TextAnalyzer};
 use crate::vocab::stemmer::{PorterStemmer, SnowballStemmer};
 
 use bmp::index::posting_list::PostingListIterator;
@@ -37,7 +37,7 @@ use crate::base::load_index;
 use crate::base::{DocId, ImpactValue, PostingValue, TermIndex};
 use crate::compress::impact::{QuantizationRange, QuantizerParams};
 use crate::index::SparseIndex;
-use crate::query::{self, QueryError, QueryNode};
+use crate::query::{self, Operator, QueryError, QueryNode, Resolved};
 use crate::search::filter::{DocBitSet, DocSetFilter};
 use crate::search::maxscore::{search_maxscore, search_maxscore_filtered, MaxScoreOptions};
 use crate::search::segments::{segment_size, Segment, SegmentAlgorithm, SegmentedSearch};
@@ -3432,6 +3432,242 @@ impl PyTextAnalyzer {
     fn analyze_query(&self, text: &str) -> HashMap<TermIndex, f32> {
         self.inner.analyze_query(text)
     }
+
+    /// Analyze a query string into tokens, with their offsets.
+    ///
+    /// Returns every token produced by the tokenizer, in text order,
+    /// including stop words and terms that are not in the vocabulary.
+    /// Counting the ``term_id`` that are not ``None`` gives exactly
+    /// ``analyze_query(text)``.
+    ///
+    /// Tokens can overlap (character bigrams of ``pipeline="pyserini"`` for
+    /// Chinese). See the "Query tokens and offsets" section of the guide.
+    fn analyze_query_tokens(&self, text: &str) -> Vec<PyQueryToken> {
+        let offsets = CodePoints::new(text);
+        self.inner
+            .analyze_query_tokens(text)
+            .into_iter()
+            .map(|token| {
+                let used = matches!(token.resolved, Resolved::Term(_));
+                PyQueryToken::new(token, &offsets, None, 1.0, used)
+            })
+            .collect()
+    }
+
+    /// Analyze a structured (matchop) query string, such as
+    /// ``#combine:0=2(a #1(b c))``, into tokens and operators, with their
+    /// offsets.
+    ///
+    /// The query is read exactly as by the search methods
+    /// (``search_maxscore_query``, ...), including the errors: a malformed
+    /// query raises a ``ValueError``.
+    fn analyze_structured_query(&self, query: &str) -> PyResult<PyStructuredQueryAnalysis> {
+        let analysis = self.inner.analyze_matchop(query).map_err(map_query_error)?;
+        let offsets = CodePoints::new(query);
+        let tokens = analysis
+            .tokens
+            .into_iter()
+            .map(|t| PyQueryToken::new(t.token, &offsets, t.parent, t.weight, t.used))
+            .collect();
+        let operators = analysis
+            .operators
+            .into_iter()
+            .map(|o| {
+                let (name, width) = match o.operator {
+                    Operator::Combine => ("combine", None),
+                    Operator::Syn => ("syn", None),
+                    Operator::Band => ("band", None),
+                    Operator::Phrase => ("phrase", None),
+                    Operator::Window(width) => ("window", Some(width)),
+                };
+                PyQueryOperator {
+                    name,
+                    width,
+                    start: offsets.index(o.span.start),
+                    end: offsets.index(o.span.end),
+                    parent: o.parent,
+                    weight: o.weight,
+                    used: o.used,
+                }
+            })
+            .collect();
+        Ok(PyStructuredQueryAnalysis { tokens, operators })
+    }
+}
+
+/// Converts byte offsets in a string to code point ones (Python's indices)
+struct CodePoints {
+    /// First byte of each character, `None` if the text is ASCII (the
+    /// offsets are the same)
+    starts: Option<Vec<usize>>,
+}
+
+impl CodePoints {
+    fn new(text: &str) -> Self {
+        Self {
+            starts: (!text.is_ascii()).then(|| text.char_indices().map(|(i, _)| i).collect()),
+        }
+    }
+
+    /// Number of characters before byte `offset` (a character boundary)
+    fn index(&self, offset: usize) -> usize {
+        match &self.starts {
+            None => offset,
+            Some(starts) => starts.partition_point(|&s| s < offset),
+        }
+    }
+}
+
+/// Python literal of an optional value
+fn repr_option<T: std::fmt::Display>(value: &Option<T>) -> String {
+    value.as_ref().map_or("None".to_string(), |v| v.to_string())
+}
+
+/// Python literal of a boolean
+fn repr_bool(value: bool) -> &'static str {
+    if value {
+        "True"
+    } else {
+        "False"
+    }
+}
+
+/// A token of a query, as read by the index's analyzer.
+///
+/// Returned by ``TextAnalyzer.analyze_query_tokens`` and
+/// ``TextAnalyzer.analyze_structured_query``.
+#[cfg_attr(feature = "stub-gen", gen_stub_pyclass)]
+#[pyclass(name = "QueryToken", frozen, get_all, module = "impact_index")]
+#[derive(Clone)]
+pub struct PyQueryToken {
+    /// Start of the token in the query, as a Python string index.
+    start: usize,
+    /// End (excluded) of the token: ``query[start:end]`` is the whole
+    /// original token, including what normalization and stemming remove.
+    end: usize,
+    /// The term after normalization and stemming. For a stop word, the form
+    /// found in the stop word list (not stemmed if it is removed before
+    /// stemming); empty for a token discarded by a Lucene analyzer for its
+    /// part of speech (Japanese, Korean) or its length.
+    term: String,
+    /// The term id, ``None`` for a stop word or if the term is not in the
+    /// vocabulary.
+    term_id: Option<TermIndex>,
+    /// Whether the token was removed as a stop word.
+    stop_word: bool,
+    /// Index in ``operators`` of the operator this token is directly in;
+    /// ``None`` at the top level and for plain text.
+    operator: Option<usize>,
+    /// Weight of the token in its parent ``#combine`` (1 elsewhere).
+    weight: f32,
+    /// Whether the term is searched. In plain text, all the tokens with a
+    /// term id are. In a structured query, a term with an id is not
+    /// searched if an operator around it is dropped, or if it is not the
+    /// first known term of its word (``a-b`` only searches ``a``).
+    used: bool,
+}
+
+impl PyQueryToken {
+    fn new(
+        token: QueryToken,
+        offsets: &CodePoints,
+        operator: Option<usize>,
+        weight: f32,
+        used: bool,
+    ) -> Self {
+        Self {
+            start: offsets.index(token.span.start),
+            end: offsets.index(token.span.end),
+            term: token.term,
+            term_id: match token.resolved {
+                Resolved::Term(ix) => Some(ix),
+                _ => None,
+            },
+            stop_word: token.resolved == Resolved::Stopword,
+            operator,
+            weight,
+            used,
+        }
+    }
+}
+
+#[cfg_attr(feature = "stub-gen", gen_stub_pymethods)]
+#[pymethods]
+impl PyQueryToken {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let term = pyo3::types::PyString::new(py, &self.term).repr()?;
+        Ok(format!(
+            "QueryToken(start={}, end={}, term={}, term_id={}, stop_word={}, operator={}, \
+             weight={}, used={})",
+            self.start,
+            self.end,
+            term,
+            repr_option(&self.term_id),
+            repr_bool(self.stop_word),
+            repr_option(&self.operator),
+            self.weight,
+            repr_bool(self.used),
+        ))
+    }
+}
+
+/// An operator of a structured query.
+#[cfg_attr(feature = "stub-gen", gen_stub_pyclass)]
+#[pyclass(name = "QueryOperator", frozen, get_all, module = "impact_index")]
+#[derive(Clone)]
+pub struct PyQueryOperator {
+    /// ``"combine"``, ``"syn"``, ``"band"``, ``"phrase"`` (``#1``) or
+    /// ``"window"`` (``#uwN``).
+    name: &'static str,
+    /// Width of a ``"window"``, ``None`` for the others.
+    width: Option<u32>,
+    /// Start of the operator (its ``#``) in the query, as a Python string
+    /// index.
+    start: usize,
+    /// End (excluded) of the operator, after its closing parenthesis.
+    end: usize,
+    /// Index in ``operators`` of the enclosing operator, ``None`` at the top
+    /// level.
+    parent: Option<usize>,
+    /// Weight of the operator in its parent ``#combine`` (1 elsewhere).
+    weight: f32,
+    /// Whether the operator is searched: false if it, or an operator around
+    /// it, is dropped (e.g. ``#1`` with a term that is not in the
+    /// vocabulary).
+    used: bool,
+}
+
+#[cfg_attr(feature = "stub-gen", gen_stub_pymethods)]
+#[pymethods]
+impl PyQueryOperator {
+    fn __repr__(&self) -> String {
+        format!(
+            "QueryOperator(name='{}', width={}, start={}, end={}, parent={}, weight={}, used={})",
+            self.name,
+            repr_option(&self.width),
+            self.start,
+            self.end,
+            repr_option(&self.parent),
+            self.weight,
+            repr_bool(self.used),
+        )
+    }
+}
+
+/// Tokens and operators of a structured query (see
+/// ``TextAnalyzer.analyze_structured_query``).
+#[cfg_attr(feature = "stub-gen", gen_stub_pyclass)]
+#[pyclass(
+    name = "StructuredQueryAnalysis",
+    frozen,
+    get_all,
+    module = "impact_index"
+)]
+pub struct PyStructuredQueryAnalysis {
+    /// The tokens, in text order.
+    tokens: Vec<PyQueryToken>,
+    /// The operators, in text order: a parent comes before its children.
+    operators: Vec<PyQueryOperator>,
 }
 
 /// Python module for sparse index construction, compression, and search.
@@ -3479,6 +3715,9 @@ fn impact_index(_py: Python, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PySegmentScoredDocument>()?;
     module.add_class::<PyBOWIndexBuilder>()?;
     module.add_class::<PyTextAnalyzer>()?;
+    module.add_class::<PyQueryToken>()?;
+    module.add_class::<PyQueryOperator>()?;
+    module.add_class::<PyStructuredQueryAnalysis>()?;
 
     // Functions
     /// Sets how index files are copied (e.g. by ``compress``, ``reorder`` or

@@ -27,6 +27,8 @@ __all__ = [
     "PForCompressor",
     "QuantizedBitPackedCompressor",
     "QuantizerParams",
+    "QueryOperator",
+    "QueryToken",
     "ReorderTransform",
     "ScoredDocument",
     "ScoredIndex",
@@ -35,6 +37,7 @@ __all__ = [
     "SeismicSearcher",
     "SparseIndexIterator",
     "SplitIndexTransform",
+    "StructuredQueryAnalysis",
     "TermImpact",
     "TextAnalyzer",
     "Transform",
@@ -680,6 +683,112 @@ class QuantizerParams:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
+class QueryOperator:
+    r"""
+    An operator of a structured query.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        ``"combine"``, ``"syn"``, ``"band"``, ``"phrase"`` (``#1``) or
+        ``"window"`` (``#uwN``).
+        """
+    @property
+    def width(self) -> typing.Optional[builtins.int]:
+        r"""
+        Width of a ``"window"``, ``None`` for the others.
+        """
+    @property
+    def start(self) -> builtins.int:
+        r"""
+        Start of the operator (its ``#``) in the query, as a Python string
+        index.
+        """
+    @property
+    def end(self) -> builtins.int:
+        r"""
+        End (excluded) of the operator, after its closing parenthesis.
+        """
+    @property
+    def parent(self) -> typing.Optional[builtins.int]:
+        r"""
+        Index in ``operators`` of the enclosing operator, ``None`` at the top
+        level.
+        """
+    @property
+    def weight(self) -> builtins.float:
+        r"""
+        Weight of the operator in its parent ``#combine`` (1 elsewhere).
+        """
+    @property
+    def used(self) -> builtins.bool:
+        r"""
+        Whether the operator is searched: false if it, or an operator around
+        it, is dropped (e.g. ``#1`` with a term that is not in the
+        vocabulary).
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class QueryToken:
+    r"""
+    A token of a query, as read by the index's analyzer.
+
+    Returned by ``TextAnalyzer.analyze_query_tokens`` and
+    ``TextAnalyzer.analyze_structured_query``.
+    """
+    @property
+    def start(self) -> builtins.int:
+        r"""
+        Start of the token in the query, as a Python string index.
+        """
+    @property
+    def end(self) -> builtins.int:
+        r"""
+        End (excluded) of the token: ``query[start:end]`` is the whole
+        original token, including what normalization and stemming remove.
+        """
+    @property
+    def term(self) -> builtins.str:
+        r"""
+        The term after normalization and stemming. For a stop word, the form
+        found in the stop word list (not stemmed if it is removed before
+        stemming); empty for a token discarded by a Lucene analyzer for its
+        part of speech (Japanese, Korean) or its length.
+        """
+    @property
+    def term_id(self) -> typing.Optional[builtins.int]:
+        r"""
+        The term id, ``None`` for a stop word or if the term is not in the
+        vocabulary.
+        """
+    @property
+    def stop_word(self) -> builtins.bool:
+        r"""
+        Whether the token was removed as a stop word.
+        """
+    @property
+    def operator(self) -> typing.Optional[builtins.int]:
+        r"""
+        Index in ``operators`` of the operator this token is directly in;
+        ``None`` at the top level and for plain text.
+        """
+    @property
+    def weight(self) -> builtins.float:
+        r"""
+        Weight of the token in its parent ``#combine`` (1 elsewhere).
+        """
+    @property
+    def used(self) -> builtins.bool:
+        r"""
+        Whether the term is searched. In plain text, all the tokens with a
+        term id are. In a structured query, a term with an id is not
+        searched if an operator around it is dropped, or if it is not the
+        first known term of its word (``a-b`` only searches ``a``).
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class ReorderTransform(Transform):
     r"""
     Transform that renumbers document ids by recursive graph bisection
@@ -934,6 +1043,23 @@ class SplitIndexTransform(Transform):
     ...
 
 @typing.final
+class StructuredQueryAnalysis:
+    r"""
+    Tokens and operators of a structured query (see
+    ``TextAnalyzer.analyze_structured_query``).
+    """
+    @property
+    def tokens(self) -> builtins.list[QueryToken]:
+        r"""
+        The tokens, in text order.
+        """
+    @property
+    def operators(self) -> builtins.list[QueryOperator]:
+        r"""
+        The operators, in text order: a parent comes before its children.
+        """
+
+@typing.final
 class TermImpact:
     r"""
     A single term impact: a (document ID, impact value) pair.
@@ -986,6 +1112,28 @@ class TextAnalyzer:
         Analyze a query string into term IDs and frequencies.
 
         Unknown terms (not in the vocabulary) are skipped.
+        """
+    def analyze_query_tokens(self, text: builtins.str) -> builtins.list[QueryToken]:
+        r"""
+        Analyze a query string into tokens, with their offsets.
+
+        Returns every token produced by the tokenizer, in text order,
+        including stop words and terms that are not in the vocabulary.
+        Counting the ``term_id`` that are not ``None`` gives exactly
+        ``analyze_query(text)``.
+
+        Tokens can overlap (character bigrams of ``pipeline="pyserini"`` for
+        Chinese). See the "Query tokens and offsets" section of the guide.
+        """
+    def analyze_structured_query(self, query: builtins.str) -> StructuredQueryAnalysis:
+        r"""
+        Analyze a structured (matchop) query string, such as
+        ``#combine:0=2(a #1(b c))``, into tokens and operators, with their
+        offsets.
+
+        The query is read exactly as by the search methods
+        (``search_maxscore_query``, ...), including the errors: a malformed
+        query raises a ``ValueError``.
         """
 
 class Transform:
